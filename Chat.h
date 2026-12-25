@@ -3,6 +3,7 @@
 
 #include "pch.h"
 #include "ChatWindow.h"
+#include "ChatEncoding.h"
 #include "GameStructures.h"
 #include "ChatEntryManager.h"
 
@@ -55,6 +56,8 @@ private:
 	}
 public:
     // Hook variables
+    kthook::kthook_simple<WNDPROC>                 mSampWindow;
+    bool                                          mNativeMessages = false;
     ChatWindow                                     mWindowMessages{ &OnWndProc };
     kthook::kthook_signal<dOnPresent>               mOnPresentHook{ get_function_address(17) };
     kthook::kthook_signal<dOnReset>                 mOnResetHook{ get_function_address(16) };
@@ -108,9 +111,10 @@ public:
     static void                         sampDeleteChatLineAll();
     static void                         chatUpdate();
     
-    static std::string                  convertToUTF8(const std::string& cp1251_str);
-    static std::string                  convertFromUTF8(const std::string& utf8_str);
     
+    static std::string convertToUTF8(const std::string& field) { return ChatEncoding::convertToUTF8(field); }
+    static std::string convertFromUTF8(const std::string& text) { return ChatEncoding::convertFromUTF8(text); }
+
     template                            <typename HookType, typename CallbackType>
     static void                         SetHook(HookType& hook, uintptr_t dest, CallbackType callback);
     
@@ -120,6 +124,7 @@ public:
     // Hooks
     static void                         InitializeSamp();
     
+    static LRESULT CALLBACK             SampWindowProc(const decltype(mSampWindow)& hook, HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK             OnWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR);
     static std::optional<HRESULT>       OnPresent(const decltype(mOnPresentHook)& hook, IDirect3DDevice9* pDevice, const RECT*, const RECT*, HWND, const RGNDATA*);
     static std::optional<HRESULT>       OnLost(const decltype(mOnResetHook)& hook, IDirect3DDevice9* pDevice, D3DPRESENT_PARAMETERS* parameters);

@@ -1,4 +1,5 @@
 ﻿#include "Menu.h"
+#include "EditorInput.h"
 
 #undef max
 #undef min
@@ -25,12 +26,57 @@ uint32_t Menu::ImVec4ToARGB(const ImVec4& color)
 	return (a << 24) | (r << 16) | (g << 8) | b;
 }
 
+namespace {
+// Reject a whole edit that cannot fit the client field. Keep the last
+// accepted UTF-8 value in sync with both ImGui and the chat history.
+template<size_t N, size_t M>
+void editField(const char* label, char (&buffer)[N], char (&field)[M])
+{
+	struct State { char* field; };
+	State state{field};
+	ImGui::InputText(label, buffer, N, ImGuiInputTextFlags_CallbackEdit,
+		[](ImGuiInputTextCallbackData* data) -> int {
+			auto& state = *static_cast<State*>(data->UserData);
+			const std::string encoded = Chat::convertFromUTF8(data->Buf);
+			if (encoded.size() >= M || (encoded.empty() && data->BufTextLen))
+			{
+				const auto previous = Chat::convertToUTF8(state.field);
+				data->DeleteChars(0, data->BufTextLen);
+				data->InsertChars(0, previous.c_str());
+				return 0;
+			}
+			memcpy(state.field, encoded.c_str(), encoded.size() + 1);
+			Chat::chatUpdate();
+			return 0;
+		}, &state);
+}
+}
+
+bool Menu::updatePointer(bool active, POINT cursor, bool left, bool right)
+{
+	const bool pressed = right && !rightDown;
+	rightDown = right;
+	if (!active)
+	{
+		rowPopup.pending = false;
+		return false;
+	}
+	// The game may consume button messages. ImGui deduplicates button
+	// states against its event queue, preserving short Win32 clicks.
+	auto& io = ImGui::GetIO();
+	io.AddMousePosEvent(static_cast<float>(cursor.x), static_cast<float>(cursor.y));
+	io.AddMouseButtonEvent(ImGuiMouseButton_Left, left);
+	io.AddMouseButtonEvent(ImGuiMouseButton_Right, right);
+	return pressed;
+}
+
 void Menu::Render()
 {
 	const auto& mSelectedLine = Chat::getInstance().mSelectedEntry;
 
 	const auto& io = ImGui::GetIO();
 	
+	if (IsEditLineActive() && mSelectedLine < 0) CloseEditLine();
 	if (IsEditLineActive()) Chat::setSampCursorMode(2);
 	const int cursorMode = Chat::getSampCursorMode();
 	const bool cursorEnabled = cursorMode >= 2 && cursorMode <= 3;
@@ -58,36 +104,23 @@ void Menu::Render()
 		auto* position = Chat::getInstance().getChatEntryManager().getByEntryId(mSelectedLine);
 		if (position)
 		{
-			ImGui::Begin("##SelectedLine", nullptr, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoBackground);
 			const auto& rect = position->rect;
-			const auto& charHeight = static_cast<size_t>(Chat::getInstance().pChat->m_nCharHeight);
-			
-			const auto
-				xPos = static_cast<float>(rect.x1) - ImGui::CalcTextSize("> ").x,
-				yPos = static_cast<float>(rect.y1) + std::ceil(static_cast<float>(rect.y2 - rect.y1) / 2.0f) - Chat::getSampFontSize() + (Chat::getSampFontSizeParam() + static_cast<float>(charHeight) / 6);
-			
-			ImGui::SetWindowPos(ImVec2(xPos, yPos));
-			ImGui::SetCursorPosX(0.0f);
-			ImGui::Text(">");
-
-			ImGui::End();
+			const float x = static_cast<float>(rect.x1) - 7.0f;
+			const float y = (rect.y1 + rect.y2) * 0.5f;
+			auto* draw = ImGui::GetForegroundDrawList();
+			const ImVec2 a(x - 5, y - 4), b(x, y), c(x - 5, y + 4);
+			draw->AddLine(a, b, IM_COL32_BLACK, 4.f);
+			draw->AddLine(b, c, IM_COL32_BLACK, 4.f);
+			draw->AddLine(a, b, IM_COL32_WHITE, 2.f);
+			draw->AddLine(b, c, IM_COL32_WHITE, 2.f);
 		}
 	}
 
 	const auto& chat = Chat::getInstance();
 	if (ImGui::Begin("##PopupWrapper", nullptr, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoTitleBar))
 	{
-		if (this->openPopup && !ImGui::IsPopupOpen("TextContextMenu"))
-		{
-			ImGui::OpenPopup("TextContextMenu");
-			this->openPopup = false;
-			this->popupActive = true;
-		} else if (this->popupActive && (!ImGui::IsPopupOpen("TextContextMenu") || mSelectedLine < 0) )
-		{
-			ClosePopup();
-		}
-
-		if (ImGui::BeginPopupContextItem("TextContextMenu"))
+		popupActive = rowPopup.begin(rightDown, mSelectedLine >= 0);
+		if (popupActive)
 		{
 			if (chat.mSelectedEntry != -1)
 			{
@@ -146,15 +179,14 @@ void Menu::Render()
 					auto& chatEntry = pChat->m_entry[chat.mSelectedEntry];
 
 					// text
-					editLineBuffer[0] = '\0';
-					strcat(editLineBuffer, chat.convertToUTF8(chatEntry.m_szText).c_str());
+					strcpy_s(editLineBuffer, chat.convertToUTF8(chatEntry.m_szText).c_str());
 					editLineColor = ARGBToImVec4(chatEntry.m_textColor);
 
 					// prefix
-					editPrefixBuffer[0] = '\0';
-					strcat(editPrefixBuffer, chat.convertToUTF8(chatEntry.m_szPrefix).c_str());
+					strcpy_s(editPrefixBuffer, chat.convertToUTF8(chatEntry.m_szPrefix).c_str());
 					editPrefixColor = ARGBToImVec4(chatEntry.m_prefixColor);
 
+					previousCursorMode = cursorMode;
 					editLineActive = true;
 				}
 				if (ImGui::MenuItem("Clear"))
@@ -173,12 +205,11 @@ void Menu::Render()
 
 	if (IsEditLineActive() && chat.mSelectedEntry > -1)
 	{
+		colorPopupActive = false;
+		ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * .5f, io.DisplaySize.y * .5f), ImGuiCond_Always, ImVec2(.5f, .5f));
 		ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.12f, 0.12f, 0.12f, 0.9f));
-		if (ImGui::Begin("##EditLine", &editLineActive, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoBackground))
+		if (ImGui::Begin("##EditLine", &editLineActive, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoBackground))
 		{
-			ImGui::SetWindowPos(ImVec2((io.DisplaySize.x - ImGui::GetWindowWidth()) * 0.5f,
-				(io.DisplaySize.y - ImGui::GetWindowHeight()) * 0.5f));
-
 			ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f, 4.0f));
 			ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4.0f, 12.0f));
 			ImGui::PushStyleColor(ImGuiCol_TextSelectedBg, ImVec4(0.5f, 0.5f, 0.5f, 1.0f));
@@ -196,6 +227,7 @@ void Menu::Render()
 
 				if (ImGui::BeginPopup("##PrefixColorPopup"))
 				{
+					colorPopupActive = true;
 					if (ImGui::ColorPicker3("##PrefixPicker",
 						(float*)&editPrefixColor,
 						ImGuiColorEditFlags_NoSidePreview | ImGuiColorEditFlags_NoSmallPreview))
@@ -204,20 +236,14 @@ void Menu::Render()
 						entry.m_prefixColor = ImVec4ToARGB(editPrefixColor);
 						chat.chatUpdate();
 					}
+					if (dismissPicker) ImGui::CloseCurrentPopup();
 					ImGui::EndPopup();
 				}
 
 				ImGui::SameLine(0.0f, 5.0f);
 
 				// ----- Prefix text -----
-				if (ImGui::InputText("##PrefixText", editPrefixBuffer, IM_ARRAYSIZE(editPrefixBuffer)))
-				{
-					auto& entry = chat.pChat->m_entry[mSelectedLine];
-					entry.m_szPrefix[0] = '\0';
-					const std::string prefix(Chat::convertFromUTF8(editPrefixBuffer));
-					strcat(entry.m_szPrefix, prefix.c_str());
-					chat.chatUpdate();
-				}
+				editField("##PrefixText", editPrefixBuffer, chat.pChat->m_entry[mSelectedLine].m_szPrefix);
 
 				// ----- Outline -----
 				ImVec2 pos = ImGui::GetItemRectMin();
@@ -243,23 +269,15 @@ void Menu::Render()
 					pChat->m_entry[mSelectedLine].m_textColor = ImVec4ToARGB(editLineColor);
 					chat.chatUpdate();
 				}
+				if (dismissPicker) ImGui::CloseCurrentPopup();
 				ImGui::EndPopup();
-			} else this->colorPopupActive = false;
+			}
+			dismissPicker = false;
 
 			ImGui::SameLine(0.0f, 5.0f);
 
-			if (ImGui::InputText("##ChatLine", editLineBuffer, IM_ARRAYSIZE(editLineBuffer)))
-			{
-				if (chat.mSelectedEntry > -1)
-				{
-					const auto& pChat = chat.pChat;
-
-					pChat->m_entry[chat.mSelectedEntry].m_szText[0] = '\0';
-					const std::string text(Chat::convertFromUTF8(editLineBuffer));
-					strcat(pChat->m_entry[chat.mSelectedEntry].m_szText, text.c_str());
-					chat.chatUpdate();
-				}
-			}
+			if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+			editField("##ChatLine", editLineBuffer, chat.pChat->m_entry[mSelectedLine].m_szText);
 
 			// Input outline
 			ImVec2 inputPos = ImGui::GetItemRectMin();
@@ -274,6 +292,8 @@ void Menu::Render()
 		ImGui::End();
 		ImGui::PopStyleColor();
 	}
+	// Render the last input changes before releasing the game window.
+	if (finishKey) CloseEditLine();
 }
 
 void Menu::RebuildFonts()
@@ -315,13 +335,7 @@ void Menu::RebuildFonts()
 
 void Menu::ShowPopup()
 {
-	this->openPopup = true;
-}
-
-void Menu::ClosePopup()
-{
-	ImGui::CloseCurrentPopup();
-	this->popupActive = false;
+	rowPopup.pending = true;
 }
 
 bool Menu::IsPopupActive() const
@@ -339,9 +353,54 @@ bool Menu::IsColorPopupActive() const
 	return this->colorPopupActive;
 }
 
+void Menu::deliverEditorInput(HWND window, UINT msg, WPARAM key, LPARAM flags)
+{
+	if (!editLineActive) return;
+	if (msg == EditorInput::Utf16)
+	{
+		if (key && key <= 0xffff && key != VK_ESCAPE && key != VK_RETURN)
+			ImGui::GetIO().AddInputCharacterUTF16(static_cast<ImWchar16>(key));
+		return;
+	}
+	if ((msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_CHAR) &&
+		(key == VK_ESCAPE || key == VK_RETURN))
+	{
+		// Escape must not revert the ImGui text buffer. Keep the editor alive
+		// through this frame for characters generated by TranslateMessage.
+		if (msg == WM_KEYUP && closeKey == key)
+			finishKey = key;
+		else
+			consumeEditorKey(msg, key, flags);
+		return;
+	}
+	ImGui_ImplWin32_WndProcHandler(window, msg, key, flags);
+}
+
+bool Menu::consumeEditorKey(UINT msg, WPARAM key, LPARAM flags)
+{
+	if (msg == WM_KILLFOCUS) closeKey = 0;
+	if (!editLineActive || (msg != WM_CHAR && msg != WM_DEADCHAR && msg != WM_KEYDOWN && msg != WM_KEYUP)) return false;
+	if (key == VK_RETURN || key == VK_ESCAPE)
+	{
+		// Escape may dismiss a color picker between key down and key up.
+		if (msg == WM_KEYDOWN && !(flags & (1L << 30)))
+		{
+			closeKey = colorPopupActive ? 0 : key;
+			dismissPicker = colorPopupActive;
+		}
+		if (msg == WM_KEYUP && closeKey == key)
+			CloseEditLine();
+	}
+	return true;
+}
+
 void Menu::CloseEditLine()
 {
+	EditorInput::stop();
+	finishKey = closeKey = 0;
+	dismissPicker = false;
 	this->editLineActive = false;
-	Chat::setSampCursorMode(0);
+	colorPopupActive = false;
+	Chat::setSampCursorMode(Chat::isInputOpen() ? previousCursorMode : 0);
 	Chat::getInstance().mSelectedEntry = -1;
 }

@@ -69,6 +69,17 @@ uintptr_t findUniquePattern(HMODULE module, const char* pattern, bool executable
 	return match;
 }
 
+// The stock first instruction and a chained x86 near jump are both five
+// bytes. Match the unchanged suffix once and reject unknown entry forms.
+// This optional lookup must never gate initialization of chat rendering.
+uintptr_t findChatWindowProc(HMODULE module)
+{
+	const auto entry = findUniquePattern(module, "?? ?? ?? ?? ?? 83 EC 10 83 F8 0A", true);
+	if (!entry) return 0;
+	const auto first = *reinterpret_cast<const uint8_t*>(entry);
+	return first == 0xA1 || first == 0xE9 ? entry : 0;
+}
+
 uintptr_t SAMPGetAddress(SAMPAddressesType type) { return sampAddresses[type]; }
 uintptr_t SAMPGetOffset(SAMPAddressesType type) { return sampAddresses[type]; }
 

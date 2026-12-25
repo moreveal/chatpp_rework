@@ -78,18 +78,14 @@ struct CChat
 
 struct CRect
 {
-	size_t x1, y1, x2, y2;
-
-	CRect()
-		: x1(SIZE_MAX), y1(SIZE_MAX),
-		x2(SIZE_MAX), y2(SIZE_MAX)
-	{}
+	long x1, y1, x2, y2;
 
 	bool operator==(const CRect& other) const {
 		return x1 == other.x1 && y1 == other.y1 && x2 == other.x2 && y2 == other.y2;
 	}
 };
 #if defined(_M_IX86)
+static_assert(sizeof(CRect) == sizeof(RECT), "SA-MP rectangle layout changed");
 static_assert(sizeof(CChatEntry) == 252, "SA-MP chat entry layout changed");
 static_assert(offsetof(CChat, m_pScrollbar) == 0x11E, "SA-MP chat layout changed");
 static_assert(offsetof(CChat, m_pTextSprite) == 0x63A6, "SA-MP sprite layout changed");

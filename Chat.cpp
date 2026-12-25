@@ -1,4 +1,5 @@
 #include "Chat.h"
+#include "EditorInput.h"
 
 #include <iostream>
 #include <algorithm>
@@ -45,6 +46,12 @@ void Chat::InitializeSamp()
 	if (!patchBytes(pageSize + 0x2F, {0x83, 0xFE, 0x14}, {0x83, 0xFE, 0x40}) ||
 		!patchBytes(pageHint + 0xD, {'2', '0'}, {'6', '4'})) return;
 	loadPosition();
+	if (const auto proc = findChatWindowProc(GetModuleHandleW(L"samp.dll")))
+	{
+		instance.mSampWindow.set_dest(proc);
+		instance.mSampWindow.set_cb(&SampWindowProc);
+		instance.mNativeMessages = instance.mSampWindow.install();
+	}
 	SetHook(instance.mChatRenderHook, SAMPGetAddress(SAMP_ADDRESS_CHAT_RENDER), &CChat__Render);
 	SetHook(instance.mChatDrawHook, SAMPGetAddress(SAMP_ADDRESS_CHAT_DRAW), &CChat__Draw);
 	SetHook(instance.mInputOpenHook, SAMPGetAddress(SAMP_ADDRESS_INPUT_OPEN), &CInput__Open);
@@ -305,103 +312,61 @@ void Chat::sampDeleteChatLineAll()
 	getInstance().chatUpdate();
 }
 
-std::string Chat::convertToUTF8(const std::string& os_str) {
-	const UINT os_codepage = GetACP();
-	
-	const int wchars_num = MultiByteToWideChar(os_codepage, 0, os_str.c_str(), -1, nullptr, 0);
-	if (wchars_num == 0) {
-		return std::string{};
-	}
-	std::wstring wstr(wchars_num, 0);
-	MultiByteToWideChar(os_codepage, 0, os_str.c_str(), -1, wstr.data(), wchars_num);
-	
-	const int utf8_chars_num = WideCharToMultiByte(CP_UTF8, 0, wstr.c_str(), -1, nullptr, 0, nullptr, nullptr);
-	if (utf8_chars_num == 0) {
-		return std::string{};
-	}
-	std::string utf8_str(utf8_chars_num, 0);
-	WideCharToMultiByte(CP_UTF8, 0, wstr.c_str(), -1, utf8_str.data(), utf8_chars_num, nullptr, nullptr);
-
-	return utf8_str;
+static bool selectRow(POINT point)
+{
+	auto& chat = Chat::getInstance();
+	auto& menu = Menu::getInstance();
+	if (menu.rowPopup.pending || menu.IsPopupActive() || menu.IsEditLineActive()) return false;
+	chat.mSelectedEntry = -1;
+	if (chat.mDragging || !chat.pChat || !chat.pChat->m_nMode ||
+		GetForegroundWindow() != chat.mGameWindow) return false;
+	const int mode = Chat::getSampCursorMode();
+	if (mode < 2 || mode > 3 || Chat::isGTAMenuActive()) return false;
+	const int slot = chat.mChatEntryManager.getEntryIdByScreenCoords(point.x, point.y);
+	if (slot < 0 || slot >= 100) return false;
+	const auto& row = chat.pChat->m_entry[slot];
+	if (!row.m_szText[0] && !row.m_szPrefix[0]) return false;
+	chat.mSelectedEntry = slot;
+	return true;
 }
 
-std::string Chat::convertFromUTF8(const std::string& utf8_str) {
-	const UINT os_codepage = GetACP();
-	
-	const int len = MultiByteToWideChar(CP_UTF8, 0, utf8_str.c_str(), -1, nullptr, 0);
-	auto* utf16_buffer = new wchar_t[len];
-	MultiByteToWideChar(CP_UTF8, 0, utf8_str.c_str(), -1, utf16_buffer, len);
-	
-	const int os_chars_num = WideCharToMultiByte(os_codepage, 0, utf16_buffer, -1, nullptr, 0, nullptr, nullptr);
-	if (os_chars_num == 0) {
-		delete[] utf16_buffer;
-		return std::string{};
-	}
-	auto* os_buffer = new char[os_chars_num];
-	WideCharToMultiByte(os_codepage, 0, utf16_buffer, -1, os_buffer, os_chars_num, nullptr, nullptr);
-
-	delete[] utf16_buffer;
-
-	std::string result(os_buffer);
-
-	delete[] os_buffer;
-
-	return result;
+static void editorMessage(HWND window, UINT msg, WPARAM key, LPARAM flags)
+{
+	Menu::getInstance().deliverEditorInput(window, msg, key, flags);
 }
 
-LRESULT CALLBACK Chat::OnWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR)
+static bool handleWindowMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
 	if (msg == WM_NCDESTROY)
 	{
-		getInstance().mWindowMessages.detach(hwnd);
-		return DefSubclassProc(hwnd, msg, wParam, lParam);
+		EditorInput::stop();
+		Chat::getInstance().mWindowMessages.detach(hwnd);
+		return false;
 	}
 	auto& menu = Menu::getInstance();
-	auto& instance = getInstance();
+
+	if (EditorInput::accept(hwnd, msg, wParam, lParam)) return true;
 
 	// ImGui key handle
 	if (menu.imguiInited) ImGui_ImplWin32_WndProcHandler(hwnd, msg, wParam, lParam);
 
-	// Check for mouse move
-	if (!instance.mDragging && (msg == WM_MOUSEMOVE || msg == WM_RBUTTONDOWN)) {
-		const auto cursorMode = getInstance().getSampCursorMode();
-		auto& mSelectedEntry = getInstance().mSelectedEntry;
-		const bool isEdit = menu.IsPopupActive() || menu.IsEditLineActive();
+	if ((msg == WM_RBUTTONDOWN || msg == WM_RBUTTONDBLCLK) && selectRow({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)}))
+		menu.ShowPopup();
 
-		if (cursorMode >= 2 && cursorMode <= 3) // SAMP Cursor is enabled
-		{
-			if (!isEdit)
-			{
-				auto xPos = GET_X_LPARAM(lParam);
-				auto yPos = GET_Y_LPARAM(lParam);
+	// ImGui has received the key. Keep it out of the game's chat input.
+	return menu.consumeEditorKey(msg, wParam, lParam);
+}
 
-				const auto entryId = getChatEntryManager().getEntryIdByScreenCoords(xPos, yPos);
-				auto& cchat = Chat::getInstance().pChat;
-				if (
-					entryId > -1 &&
-					cchat && cchat->m_entry[entryId].m_textColor != 0
-				) {
-					mSelectedEntry = entryId;
+LRESULT CALLBACK Chat::SampWindowProc(const decltype(mSampWindow)& hook, HWND hwnd, UINT msg, WPARAM key, LPARAM flags)
+{
+	if (hwnd == getGameHWND() && handleWindowMessage(hwnd, msg, key, flags)) return TRUE;
+	return hook.call_trampoline(hwnd, msg, key, flags);
+}
 
-					if (msg == WM_RBUTTONDOWN) menu.ShowPopup();
-				}
-				else mSelectedEntry = -1;
-			}
-		}
-		else if (!isEdit) mSelectedEntry = -1;
-	}
-
-	// Close editline window by esc/enter + block keys for game
-	if (menu.IsEditLineActive())
-	{
-		if ((msg == WM_CHAR || msg == WM_KEYUP || msg == WM_KEYDOWN) && (wParam == VK_RETURN || wParam == VK_ESCAPE))
-		{
-			if (msg != WM_KEYUP) return TRUE;
-			if (!menu.IsColorPopupActive()) menu.CloseEditLine();
-		}
-	}
-
-	return DefSubclassProc(hwnd, msg, wParam, lParam);
+LRESULT CALLBACK Chat::OnWndProc(HWND hwnd, UINT msg, WPARAM key, LPARAM flags, UINT_PTR, DWORD_PTR)
+{
+	if (handleWindowMessage(hwnd, msg, key, flags)) return TRUE;
+	return DefSubclassProc(hwnd, msg, key, flags);
 }
 
 std::optional<HRESULT> Chat::OnPresent(const decltype(mOnPresentHook)& hook, IDirect3DDevice9* pDevice, const RECT*, const RECT*, HWND, const RGNDATA*) {
@@ -412,8 +377,9 @@ std::optional<HRESULT> Chat::OnPresent(const decltype(mOnPresentHook)& hook, IDi
 	InitializeSamp();
 	if (!SAMPGetAddress(SAMP_ADDRESS_CHAT_RENDER) || !getInstance().pChat) return std::nullopt;
 
-	// Do not require an untouched SA-MP window procedure to initialize chat.
-	getInstance().mWindowMessages.attach(creation.hFocusWindow);
+	// Exactly one window route, even when another plugin initialized first.
+	if (!getInstance().mNativeMessages)
+		getInstance().mWindowMessages.attach(creation.hFocusWindow);
 	if (!menu.imguiInited) {
 		ImGui::CreateContext();
 		ImGui_ImplWin32_Init(getGameHWND());
@@ -427,12 +393,29 @@ std::optional<HRESULT> Chat::OnPresent(const decltype(mOnPresentHook)& hook, IDi
 		menu.imguiInited = true;
 	}
 
+	if (menu.IsEditLineActive()) EditorInput::drain(editorMessage);
 	ImGui_ImplDX9_NewFrame();
 	ImGui_ImplWin32_NewFrame();
+	POINT cursor{};
+	const int mode = getSampCursorMode();
+	const bool active = GetForegroundWindow() == getGameHWND() && mode >= 2 && mode <= 3 &&
+		getInstance().pChat->m_nMode && !isGTAMenuActive() &&
+		GetCursorPos(&cursor) && ScreenToClient(getGameHWND(), &cursor);
+	const bool pressed = menu.updatePointer(active, cursor, (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0,
+		(GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
+	auto& io = ImGui::GetIO();
+	const bool trickle = io.ConfigInputTrickleEventQueue;
+	if (menu.finishKey) io.ConfigInputTrickleEventQueue = false;
 	ImGui::NewFrame();
+	io.ConfigInputTrickleEventQueue = trickle;
 	updateMoveDrag();
+	// Scrolling or receiving a message can move a row under a stationary mouse.
+	if (active && selectRow(cursor) && pressed)
+		menu.ShowPopup();
 
 	menu.Render();
+	if (menu.IsEditLineActive() && !EditorInput::start(getGameHWND()))
+		menu.CloseEditLine();
 
 	ImGui::EndFrame();
 	ImGui::Render();
@@ -509,23 +492,7 @@ int __fastcall Chat::CChat__RenderEntry(const decltype(mChatRenderEntryHook)& ho
 {
 	auto& instance = getInstance();
 	auto* chat = reinterpret_cast<CChat*>(ptr);
-	const auto source = reinterpret_cast<uintptr_t>(src);
-	const auto first = reinterpret_cast<uintptr_t>(&chat->m_entry[0]);
-	const auto last = reinterpret_cast<uintptr_t>(&chat->m_entry[100]);
-	if (source >= first && source < last)
-	{
-		const size_t relative = source - first;
-		const size_t field = relative % sizeof(CChatEntry);
-		if (field == offsetof(CChatEntry, m_szPrefix) || field == offsetof(CChatEntry, m_szText))
-		{
-			CRect hit{};
-			hit.x1 = std::min<size_t>(45, rect.x1) + instance.mOffsetX;
-			hit.y1 = rect.y1 + instance.mOffsetY;
-			hit.x2 = rect.x2 + instance.mOffsetX;
-			hit.y2 = rect.y1 + chat->m_nCharHeight + 1 + instance.mOffsetY;
-			instance.mChatEntryManager.observe(static_cast<int>(relative / sizeof(CChatEntry)), hit);
-		}
-	}
+	instance.mChatEntryManager.observeDraw(*chat, src, rect, instance.mOffsetX, instance.mOffsetY);
 	if (!(chat->m_bRenderToSurface && chat->pad_[1]))
 	{
 		rect.x1 += instance.mOffsetX;

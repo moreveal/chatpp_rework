@@ -22,6 +22,7 @@ public:
 
     void clear();
     void translate(int dx, int dy);
+    void observeDraw(const CChat& chat, const char* text, CRect rect, int dx, int dy);
     void observe(int entryId, const CRect& rect);
 
     [[nodiscard]]

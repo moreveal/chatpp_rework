@@ -21,12 +21,12 @@ When the chat input is open, drag the small square to its left. It brightens on 
 
 **Compatibility check (Windows):**
 
-Chat++ receives mouse and keyboard events through the Windows subclass chain. It can start when another plugin has already changed the SA:MP window procedure.
+Chat++ chains the SA:MP window procedure when it recognizes the original entry or an existing near jump. If that optional step fails, the Windows subclass chain handles messages and the rest of the plugin still starts. While editing a line, Chat++ routes keyboard messages to the editor on the game window thread before normal dispatch.
 
 From an x86 MSVC developer prompt, run the following with your local client files.
 
 ```bat
-cl /std:c++17 /EHsc tests\Compatibility.cpp /link user32.lib
+cl /std:c++17 /EHsc tests\Compatibility.cpp ChatEntryManager.cpp /link user32.lib
 Compatibility.exe R1\samp.dll R3\samp.dll R5\samp.dll DL\samp.dll
 ```
 
