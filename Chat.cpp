@@ -1,4 +1,4 @@
-﻿#include "Chat.h"
+#include "Chat.h"
 
 #include <iostream>
 #include <algorithm>
@@ -10,6 +10,7 @@
 
 #include "ChatEntryManager.h"
 #include "Menu.h"
+#include "SampSymbols.h"
 
 struct LineVertex
 {
@@ -25,88 +26,6 @@ struct Rect
 };
 
 namespace {
-std::array<uintptr_t, SAMP_ADDRESS_AMOUNT> sampAddresses{};
-
-uintptr_t findUniquePattern(HMODULE module, const char* pattern, bool executable)
-{
-	if (!module) return 0;
-	std::vector<int> bytes;
-	std::istringstream stream(pattern);
-	std::string token;
-	while (stream >> token)
-		bytes.push_back(token == "??" ? -1 : static_cast<int>(std::strtoul(token.c_str(), nullptr, 16)));
-	if (bytes.empty()) return 0;
-
-	const auto* base = reinterpret_cast<const uint8_t*>(module);
-	const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-	if (dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
-	const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
-	if (nt->Signature != IMAGE_NT_SIGNATURE) return 0;
-
-	uintptr_t match = 0;
-	const auto* section = IMAGE_FIRST_SECTION(nt);
-	for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++section)
-	{
-		if (!(section->Characteristics & IMAGE_SCN_MEM_READ) ||
-			(executable && !(section->Characteristics & IMAGE_SCN_MEM_EXECUTE))) continue;
-		const size_t length = section->Misc.VirtualSize;
-		if (length < bytes.size()) continue;
-		const auto* start = base + section->VirtualAddress;
-		for (size_t pos = 0; pos <= length - bytes.size(); ++pos)
-		{
-			size_t j = 0;
-			for (; j < bytes.size(); ++j)
-				if (bytes[j] >= 0 && start[pos + j] != bytes[j]) break;
-			if (j != bytes.size()) continue;
-			if (match) return 0; // Ambiguous signatures must never install a hook.
-			match = reinterpret_cast<uintptr_t>(start + pos);
-		}
-	}
-	return match;
-}
-
-uintptr_t SAMPGetAddress(SAMPAddressesType type) { return sampAddresses[type]; }
-uintptr_t SAMPGetOffset(SAMPAddressesType type) { return sampAddresses[type]; }
-
-bool resolveSampSymbols()
-{
-	const auto module = reinterpret_cast<HMODULE>(Chat::getSampBaseAddress());
-	if (!module) return false;
-	struct Signature { SAMPAddressesType type; const char* pattern; bool code; };
-	static constexpr Signature signatures[] = {
-		{ SAMP_ADDRESS_CHATINPUT_WNDPROC, "A1 ?? ?? ?? ?? 83 EC 10 83 F8 0A", true },
-		{ SAMP_ADDRESS_CHAT_RENDER, "55 8B EC 83 E4 F8 83 EC 70", true },
-		{ SAMP_ADDRESS_CHAT_RENDER_ENTRY, "55 8B EC 83 E4 F8 81 EC 0C 02 00 00", true },
-		{ SAMP_ADDRESS_CHAT_ADD_ENTRY, "55 56 8B E9 57 8D BD ?? ?? ?? ?? 8D B5 ?? ?? ?? ?? B9 9C 18 00 00", true },
-		{ SAMP_ADDRESS_CHAT_GET_FONTFACE, "8B 0D ?? ?? ?? ?? 85 C9 74 1F 68 ?? ?? ?? ?? E8 ?? ?? ?? ?? 85 C0 74 11", true },
-		{ SAMP_ADDRESS_COMMAND_SET_PAGESIZE, "51 56 8B 74 24 ?? 8B C6 8D 50 ?? EB ?? 8D 49 ?? 8A 08 40 84 C9 75 ?? 2B C2 89 44 24 ?? 74 ?? 56 E8 ?? ?? ?? ?? 8B F0 83 C4 04 83 FE 0A", true },
-		{ SAMP_ADDRESS_COMMAND_SET_PAGESIZE_HINT, "70 61 67 65 73 69 7A 65 20 5B 31 30 2D 32 30 5D 20 28 6C 69 6E 65 73 29", false },
-		{ SAMP_ADDRESS_FONTSIZE_VALUE, "A1 ?? ?? ?? ?? 3D 00 04 00 00", true },
-		{ SAMP_ADDRESS_RECALC_FONTSIZE, "83 EC 10 56 68 00 00 00 FF", true },
-		{ SAMP_ADDRESS_GAME_SET_CURSOR_MODE, "55 8B EC 8B 45 ?? 83 F8 02", true },
-		{ SAMP_ADDRESS_CHAT_DRAW, "56 8B F1 8B 86 ?? ?? ?? ?? 85 C0 0F 84 ?? ?? ?? ?? 8B 4E", true },
-		{ SAMP_ADDRESS_INPUT_OPEN, "83 EC 10 56 8B F1 8B 86", true },
-		{ SAMP_ADDRESS_GAME_MENU_VISIBLE, "8B 0D ?? ?? ?? ?? 33 C0 85 C9 0F 95 C0", true }
-	};
-	std::array<uintptr_t, SAMP_ADDRESS_AMOUNT> resolved{};
-	for (const auto& sig : signatures)
-	{
-		resolved[sig.type] = findUniquePattern(module, sig.pattern, sig.code);
-		if (!resolved[sig.type]) return false;
-	}
-	const auto gameReference = findUniquePattern(module,
-		"8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 85 C0 74 ?? C7 86 D6 63 00 00 00 00 00 00", true);
-	if (!gameReference) return false;
-	resolved[SAMP_ADDRESS_GLOBAL_GAME_PTR] = *reinterpret_cast<const uint32_t*>(gameReference + 2);
-	const auto cursorModeWrite = findUniquePattern(module,
-		"C7 46 ?? 02 00 00 00 5F 5E 5D C2 08 00", true);
-	if (!cursorModeWrite) return false;
-	resolved[SAMP_OFFSET_GLOBAL_GAME_MOUSEMODE] = *reinterpret_cast<const uint8_t*>(cursorModeWrite + 2);
-	if (resolved[SAMP_OFFSET_GLOBAL_GAME_MOUSEMODE] == 0) return false;
-	sampAddresses = resolved;
-	return true;
-}
-
 bool patchBytes(uintptr_t address, const std::vector<unsigned char>& expected, const std::vector<unsigned char>& replacement)
 {
 	if (!address || expected.size() != replacement.size()) return false;
@@ -119,7 +38,7 @@ bool patchBytes(uintptr_t address, const std::vector<unsigned char>& expected, c
 void Chat::InitializeSamp()
 {
 	static bool initialized = false;
-	if (initialized || !isSampAvailable() || !resolveSampSymbols()) return;
+	if (initialized || !resolveSampSymbols(GetModuleHandleW(L"samp.dll"))) return;
 	auto& instance = getInstance();
 	const auto pageSize = SAMPGetAddress(SAMP_ADDRESS_COMMAND_SET_PAGESIZE);
 	const auto pageHint = SAMPGetAddress(SAMP_ADDRESS_COMMAND_SET_PAGESIZE_HINT);
@@ -130,20 +49,9 @@ void Chat::InitializeSamp()
 	SetHook(instance.mChatDrawHook, SAMPGetAddress(SAMP_ADDRESS_CHAT_DRAW), &CChat__Draw);
 	SetHook(instance.mInputOpenHook, SAMPGetAddress(SAMP_ADDRESS_INPUT_OPEN), &CInput__Open);
 	SetHook(instance.mChatRenderEntryHook, SAMPGetAddress(SAMP_ADDRESS_CHAT_RENDER_ENTRY), &CChat__RenderEntry);
-	SetHook(instance.mWndProcHook, SAMPGetAddress(SAMP_ADDRESS_CHATINPUT_WNDPROC), &OnWndProc);
 	SetHook(instance.mChatAddEntryHook, SAMPGetAddress(SAMP_ADDRESS_CHAT_ADD_ENTRY), &CChat__AddEntry);
 	SetHook(instance.mChatRecalcFontSizeHook, SAMPGetAddress(SAMP_ADDRESS_RECALC_FONTSIZE), &CChat__RecalcFontSize);
 	initialized = true;
-}
-
-uintptr_t Chat::getSampBaseAddress()
-{
-	return reinterpret_cast<uintptr_t>(GetModuleHandleA("samp.dll"));
-}
-
-bool Chat::isSampAvailable()
-{
-	return getSampBaseAddress() != 0;
 }
 
 bool Chat::isGTAMenuActive()
@@ -441,8 +349,13 @@ std::string Chat::convertFromUTF8(const std::string& utf8_str) {
 	return result;
 }
 
-HRESULT __stdcall Chat::OnWndProc(const decltype(mWndProcHook)& hook, HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+LRESULT CALLBACK Chat::OnWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR)
 {
+	if (msg == WM_NCDESTROY)
+	{
+		getInstance().mWindowMessages.detach(hwnd);
+		return DefSubclassProc(hwnd, msg, wParam, lParam);
+	}
 	auto& menu = Menu::getInstance();
 	auto& instance = getInstance();
 
@@ -488,16 +401,19 @@ HRESULT __stdcall Chat::OnWndProc(const decltype(mWndProcHook)& hook, HWND hwnd,
 		}
 	}
 
-	return hook.call_trampoline(hwnd, msg, wParam, lParam);
+	return DefSubclassProc(hwnd, msg, wParam, lParam);
 }
 
 std::optional<HRESULT> Chat::OnPresent(const decltype(mOnPresentHook)& hook, IDirect3DDevice9* pDevice, const RECT*, const RECT*, HWND, const RGNDATA*) {
 	auto& menu = Menu::getInstance();
 	D3DDEVICE_CREATION_PARAMETERS creation{};
-	if (SUCCEEDED(pDevice->GetCreationParameters(&creation))) getInstance().mGameWindow = creation.hFocusWindow;
+	if (FAILED(pDevice->GetCreationParameters(&creation)) || !creation.hFocusWindow) return std::nullopt;
+	getInstance().mGameWindow = creation.hFocusWindow;
 	InitializeSamp();
 	if (!SAMPGetAddress(SAMP_ADDRESS_CHAT_RENDER) || !getInstance().pChat) return std::nullopt;
 
+	// Do not require an untouched SA-MP window procedure to initialize chat.
+	getInstance().mWindowMessages.attach(creation.hFocusWindow);
 	if (!menu.imguiInited) {
 		ImGui::CreateContext();
 		ImGui_ImplWin32_Init(getGameHWND());

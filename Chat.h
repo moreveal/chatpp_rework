@@ -2,32 +2,11 @@
 #define CHAT_H
 
 #include "pch.h"
+#include "ChatWindow.h"
 #include "GameStructures.h"
 #include "ChatEntryManager.h"
 
 class ChatEntryManager;
-
-enum SAMPAddressesType {
-	// Addresses
-    SAMP_ADDRESS_CHATINPUT_WNDPROC,
-    SAMP_ADDRESS_CHAT_RENDER,
-    SAMP_ADDRESS_CHAT_RENDER_ENTRY,
-    SAMP_ADDRESS_CHAT_ADD_ENTRY,
-    SAMP_ADDRESS_CHAT_GET_FONTFACE,
-    SAMP_ADDRESS_COMMAND_SET_PAGESIZE,
-    SAMP_ADDRESS_COMMAND_SET_PAGESIZE_HINT,
-    SAMP_ADDRESS_GLOBAL_GAME_PTR,
-    SAMP_ADDRESS_FONTSIZE_VALUE,
-    SAMP_ADDRESS_RECALC_FONTSIZE,
-    SAMP_ADDRESS_GAME_SET_CURSOR_MODE,
-    SAMP_ADDRESS_CHAT_DRAW,
-    SAMP_ADDRESS_INPUT_OPEN,
-    SAMP_ADDRESS_GAME_MENU_VISIBLE,
-    // Offsets
-    SAMP_OFFSET_GLOBAL_GAME_MOUSEMODE,
-    // Counter
-    SAMP_ADDRESS_AMOUNT
-};
 
 // Definitions
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -76,7 +55,7 @@ private:
 	}
 public:
     // Hook variables
-    kthook::kthook_simple<WNDPROC>                  mWndProcHook;
+    ChatWindow                                     mWindowMessages{ &OnWndProc };
     kthook::kthook_signal<dOnPresent>               mOnPresentHook{ get_function_address(17) };
     kthook::kthook_signal<dOnReset>                 mOnResetHook{ get_function_address(16) };
     kthook::kthook_simple<dChatRender>              mChatRenderHook;
@@ -107,8 +86,6 @@ public:
     POINT                               mLastMouse{};
     
     // Functions
-    static uintptr_t                    getSampBaseAddress();
-    static bool                         isSampAvailable();
     static bool                         isGTAMenuActive();
     static HWND                         getGameHWND();
     static RECT                         getMoveHandleRect();
@@ -143,7 +120,7 @@ public:
     // Hooks
     static void                         InitializeSamp();
     
-    static HRESULT __stdcall            OnWndProc(const decltype(mWndProcHook)& hook, HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam);
+    static LRESULT CALLBACK             OnWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR);
     static std::optional<HRESULT>       OnPresent(const decltype(mOnPresentHook)& hook, IDirect3DDevice9* pDevice, const RECT*, const RECT*, HWND, const RGNDATA*);
     static std::optional<HRESULT>       OnLost(const decltype(mOnResetHook)& hook, IDirect3DDevice9* pDevice, D3DPRESENT_PARAMETERS* parameters);
     static void                         OnReset(const decltype(mOnResetHook)& hook, HRESULT& return_value, IDirect3DDevice9* pDevice, D3DPRESENT_PARAMETERS* parameters);
